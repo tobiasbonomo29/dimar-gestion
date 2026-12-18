@@ -38,3 +38,9 @@ yarn-error.log*
 /*.csv
 /*.xls
 /*.xlsx
+
+# Comprobantes financieros sueltos (no subir al repo)
+/*.pdf
+/*.jpeg
+/*.jpg
+/*.png

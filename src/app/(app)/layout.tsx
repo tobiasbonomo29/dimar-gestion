@@ -6,6 +6,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { createClient } from "@/lib/supabase/server";
 import { EmpresaProvider } from "@/components/empresa-provider";
 import { getEmpresaActual } from "@/features/unidades/queries";
+import { ChatWidget } from "@/features/asistente/components/chat-widget";
 
 export default async function AppLayout({
   children,
@@ -53,6 +54,7 @@ export default async function AppLayout({
         />
         <main className="flex-1 p-3 sm:p-4 md:p-8">{children}</main>
       </div>
+      <ChatWidget />
     </div>
     </EmpresaProvider>
   );
