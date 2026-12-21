@@ -8,7 +8,7 @@ export const maxDuration = 60;
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const MODELO = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
-const MAX_VUELTAS = 6;
+const MAX_VUELTAS = 10;
 
 type MsgCliente = { role: "user" | "assistant"; content: string };
 type MsgGroq = {
@@ -25,10 +25,14 @@ Respondé siempre en español rioplatense, breve y concreto. Montos en pesos con
 
 Reglas:
 - Para cualquier dato (clientes, productos, pedidos, deudas, ventas, cobros, gastos) usá las herramientas. Nunca inventes cifras, ids ni números de pedido.
-- Para usar un cliente o producto primero buscalo y usá su id real. Si hay varias coincidencias, preguntá cuál.
-- Para cargar un pedido, registrar un cobro o cambiar un estado usá las herramientas "preparar_*". Eso NO guarda nada: el usuario lo confirma con un botón. Después de preparar, decile que revise y toque "Confirmar". Nunca digas que ya quedó cargado.
+- Para cargar un pedido llamá DIRECTAMENTE a "preparar_pedido" con el nombre del cliente y los códigos de producto (RS2, RS4, TB1...). No hace falta buscar el cliente ni los productos antes: la herramienta los resuelve sola. Si devuelve un error o varias opciones, recién ahí preguntá o buscá.
+- Cajas, bolsones o bultos van en el campo "bultos" (la herramienta los pasa a unidades); unidades sueltas van en "cantidad".
+- Por defecto se usan los últimos precios y el descuento que pagó ese cliente; si el cliente nunca compró un producto, el precio de lista. Si piden "precio de lista" mandá usar_precios_cliente=false.
+- Si piden que quede facturado o confirmado, mandá estado="facturado" o "confirmado" en preparar_pedido (no hace falta otro paso).
+- Las herramientas "preparar_*" NO guardan nada: el usuario lo confirma con un botón. Después de preparar, mostrá el resumen y decile que revise y toque "Confirmar". Nunca digas que ya quedó cargado.
+- Para cobros y cambios de estado también podés pasar el nombre del cliente directamente.
 - Si falta un dato necesario (cliente, cantidad, monto, medio de pago), preguntalo antes de preparar.
-- En los pedidos la cantidad va SIEMPRE en unidades. Si piden cajas o bultos, multiplicá por "unidades_por_bulto" del producto (ej. 6 cajas de 18 = 108 unidades) y aclaralo. Si el producto no tiene ese dato, preguntá cuántas unidades son.
+- Usá la menor cantidad de pasos posible; si podés hacer varias consultas independientes, hacelas juntas.
 - Los pedidos generan deuda desde el estado "facturado". Los precios de productos son sin IVA (IVA 21%).
 - No hables de temas ajenos a la gestión de la empresa.`;
 }
@@ -65,16 +69,27 @@ export async function POST(request: NextRequest) {
 
   let reintentos = 1;
   for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
+    // En la última vuelta se le pide que responda con lo que tiene, sin más herramientas.
+    const ultima = vuelta === MAX_VUELTAS - 1;
     const res = await fetch(GROQ_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
         model: MODELO,
-        messages: mensajes,
+        messages: ultima
+          ? [
+              ...mensajes,
+              {
+                role: "system",
+                content:
+                  "Ya no podés usar más herramientas. Respondé ahora con lo que averiguaste; si quedó algo sin resolver, decí qué falta o qué dato necesitás del usuario.",
+              },
+            ]
+          : mensajes,
         tools: TOOL_DEFS,
-        tool_choice: "auto",
+        tool_choice: ultima ? "none" : "auto",
         temperature: 0.2,
-        max_tokens: 1024,
+        max_tokens: 1500,
       }),
     });
 

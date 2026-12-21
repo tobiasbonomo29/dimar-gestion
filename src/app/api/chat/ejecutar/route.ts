@@ -32,7 +32,7 @@ export async function POST(request: NextRequest) {
         vendedor_id: "",
         origen: "",
         fecha_estimada_entrega: d.fecha_estimada_entrega ?? "",
-        descuento_porcentaje: "0",
+        descuento_porcentaje: String(d.descuento_porcentaje ?? 0),
         iva_porcentaje: "21",
         notas: d.notas ?? "",
         items: d.items.map((i) => ({
@@ -45,9 +45,16 @@ export async function POST(request: NextRequest) {
       });
       if (!r.ok) return NextResponse.json(r);
       const { data } = await supabase.from("pedidos").select("numero").eq("id", r.data.id).maybeSingle();
+      let estado = "cotizado";
+      let aviso = "";
+      if (d.estado_final && d.estado_final !== "cotizado") {
+        const c = await cambiarEstadoPedido(r.data.id, d.estado_final, "Desde el asistente IA");
+        if (c.ok) estado = d.estado_final;
+        else aviso = ` No se pudo pasar a ${d.estado_final}: ${c.error}`;
+      }
       return NextResponse.json({
         ok: true,
-        mensaje: `Pedido #${data?.numero ?? ""} creado (cotizado).`,
+        mensaje: `Pedido #${data?.numero ?? ""} creado (${estado}).${aviso}`,
         href: `/pedidos/${r.data.id}`,
       });
     }

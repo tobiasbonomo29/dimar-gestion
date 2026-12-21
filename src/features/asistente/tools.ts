@@ -22,6 +22,9 @@ export type AccionPendiente =
         cliente_id: string;
         notas: string;
         fecha_estimada_entrega: string;
+        descuento_porcentaje?: number;
+        /** Estado en que queda el pedido después de crearlo (default: cotizado). */
+        estado_final?: EstadoPedido;
         items: {
           producto_id: string | null;
           descripcion: string;
@@ -169,29 +172,52 @@ const TOOL_DEFS_BASE = [
   {
     type: "function",
     function: {
+      name: "precios_cliente",
+      description:
+        "Últimos precios que se le cobraron a un cliente por cada producto (según sus pedidos anteriores) y el descuento de su último pedido.",
+      parameters: {
+        type: "object",
+        properties: { cliente: { type: "string", description: "id o nombre del cliente" } },
+        required: ["cliente"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "preparar_pedido",
       description:
-        "Prepara un pedido nuevo (queda en estado cotizado) para que el usuario lo confirme. Usá ids reales de buscar_clientes y buscar_productos. Si no se indica precio se usa el precio de lista.",
+        "Prepara un pedido nuevo para que el usuario lo confirme. Se puede llamar DIRECTAMENTE con el nombre del cliente y los códigos de producto (RS2, TB1...), sin buscar antes. " +
+        "Cantidades: usá 'bultos' si piden cajas/bolsones/bultos (el sistema convierte a unidades) o 'cantidad' si piden unidades. " +
+        "Precio: si no se indica, usa el último precio que pagó ese cliente por el producto y, si nunca lo compró, el de lista.",
       parameters: {
         type: "object",
         properties: {
-          cliente_id: { type: "string" },
+          cliente: { type: "string", description: "id o nombre del cliente" },
           items: {
             type: "array",
             items: {
               type: "object",
               properties: {
-                producto_id: { type: "string" },
-                cantidad: { type: "number" },
-                precio_unitario: { type: "number", description: "Opcional, sin IVA" },
+                codigo: { type: "string", description: "Código o nombre del producto (ej. RS4)" },
+                producto_id: { type: "string", description: "Alternativa a codigo" },
+                bultos: { type: "number", description: "Cantidad de cajas / bolsones / bultos" },
+                cantidad: { type: "number", description: "Cantidad en unidades (si no se usa bultos)" },
+                precio_unitario: { type: "number", description: "Precio por unidad sin IVA. Omitir para usar el del cliente" },
               },
-              required: ["producto_id", "cantidad"],
             },
+          },
+          usar_precios_cliente: { type: "boolean", description: "Default true. false = precio de lista" },
+          descuento_porcentaje: { type: "number", description: "Omitir para usar el del último pedido del cliente" },
+          estado: {
+            type: "string",
+            enum: ["cotizado", "confirmado", "facturado"],
+            description: "Estado en que queda el pedido (default cotizado). Ej: 'marcalo como facturado' → facturado",
           },
           notas: { type: "string" },
           fecha_estimada_entrega: { type: "string", description: "YYYY-MM-DD, opcional" },
         },
-        required: ["cliente_id", "items"],
+        required: ["cliente", "items"],
       },
     },
   },
@@ -203,7 +229,7 @@ const TOOL_DEFS_BASE = [
       parameters: {
         type: "object",
         properties: {
-          cliente_id: { type: "string" },
+          cliente_id: { type: "string", description: "id o nombre del cliente" },
           pedido_numero: { type: "number", description: "Número de pedido al que se imputa (opcional)" },
           monto: { type: "number" },
           fecha: { type: "string", description: "YYYY-MM-DD (default hoy)" },
@@ -266,6 +292,74 @@ type Args = Record<string, unknown>;
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 const num = (v: unknown) => (typeof v === "number" ? v : Number(v));
 const like = (s: string) => `%${s.replace(/[%_,()]/g, " ").trim()}%`;
+
+const ES_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const normal = (s: string) =>
+  s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+type ClienteMin = { id: string; razon_social: string };
+
+/** Resuelve un cliente por id o por nombre/CUIT. Si hay varias coincidencias devuelve las opciones. */
+async function resolverCliente(db: Supa, ref: string): Promise<{ cliente?: ClienteMin; error?: string; opciones?: string[] }> {
+  if (!ref) return { error: "Falta el cliente" };
+  if (ES_UUID.test(ref)) {
+    const { data } = await db.from("clientes").select("id, razon_social").eq("id", ref).maybeSingle();
+    return data ? { cliente: data } : { error: "No existe un cliente con ese id" };
+  }
+  const { data } = await db
+    .from("clientes")
+    .select("id, razon_social")
+    .or(`razon_social.ilike.${like(ref)},cuit.ilike.${like(ref)}`)
+    .limit(10);
+  const lista = (data ?? []) as ClienteMin[];
+  if (lista.length === 1) return { cliente: lista[0] };
+  const exacto = lista.find((c) => normal(c.razon_social) === normal(ref));
+  if (exacto) return { cliente: exacto };
+  if (!lista.length) return { error: `No encontré ningún cliente que coincida con "${ref}"` };
+  return { error: "Hay varios clientes que coinciden: preguntale al usuario cuál.", opciones: lista.map((c) => c.razon_social) };
+}
+
+type ProductoMin = {
+  id: string;
+  codigo: string | null;
+  nombre: string;
+  precio_base: number;
+  unidades_por_bulto: number | null;
+  tipo_bulto: string | null;
+};
+
+/** Últimos precios (por producto) y descuento del último pedido no cancelado de un cliente. */
+async function preciosDelCliente(db: Supa, clienteId: string) {
+  const { data: peds } = await db
+    .from("pedidos")
+    .select("id, numero, descuento_porcentaje, fecha_creacion")
+    .eq("cliente_id", clienteId)
+    .neq("estado", "cancelado")
+    .order("numero", { ascending: false })
+    .limit(50);
+  const pedidos = (peds ?? []) as { id: string; numero: number; descuento_porcentaje: number | null; fecha_creacion: string }[];
+  const precios = new Map<string, { precio: number; pedido: number; fecha: string }>();
+  if (pedidos.length) {
+    const { data: items } = await db
+      .from("pedido_items")
+      .select("producto_id, precio_unitario, pedido_id")
+      .in(
+        "pedido_id",
+        pedidos.map((p) => p.id),
+      );
+    const orden = new Map(pedidos.map((p) => [p.id, p]));
+    const filas = ((items ?? []) as { producto_id: string | null; precio_unitario: number; pedido_id: string }[])
+      .filter((i) => i.producto_id && orden.has(i.pedido_id))
+      .sort((a, b) => orden.get(b.pedido_id)!.numero - orden.get(a.pedido_id)!.numero);
+    for (const i of filas) {
+      if (!precios.has(i.producto_id!)) {
+        const p = orden.get(i.pedido_id)!;
+        precios.set(i.producto_id!, { precio: Number(i.precio_unitario), pedido: p.numero, fecha: p.fecha_creacion });
+      }
+    }
+  }
+  return { precios, descuento: pedidos.length ? Number(pedidos[0].descuento_porcentaje ?? 0) : 0, ultimoPedido: pedidos[0]?.numero };
+}
 
 async function pedidoPorNumero(db: Supa, numero: number) {
   const { data } = await db
@@ -446,33 +540,117 @@ export async function ejecutarTool(nombre: string, args: Args): Promise<ToolResu
       };
     }
 
+    case "precios_cliente": {
+      const rc = await resolverCliente(db, str(args.cliente) || str(args.cliente_id));
+      if (!rc.cliente) return { contenido: { error: rc.error, opciones: rc.opciones } };
+      const { precios, descuento, ultimoPedido } = await preciosDelCliente(db, rc.cliente.id);
+      const ids = [...precios.keys()];
+      const { data: prods } = ids.length
+        ? await db.from("productos").select("id, codigo, nombre").in("id", ids)
+        : { data: [] as { id: string; codigo: string | null; nombre: string }[] };
+      return {
+        contenido: {
+          cliente: rc.cliente.razon_social,
+          ultimo_pedido: ultimoPedido ?? null,
+          descuento_ultimo_pedido: descuento,
+          precios: (prods ?? []).map((p) => ({
+            codigo: p.codigo,
+            producto: p.nombre,
+            precio_unitario_sin_iva: precios.get(p.id)!.precio,
+            del_pedido: precios.get(p.id)!.pedido,
+          })),
+        },
+      };
+    }
+
     case "preparar_pedido": {
-      const clienteId = str(args.cliente_id);
-      const { data: cliente } = await db.from("clientes").select("id, razon_social").eq("id", clienteId).maybeSingle();
-      if (!cliente) return { contenido: { error: "cliente_id inválido: buscá el cliente primero" } };
-      const pedidos = Array.isArray(args.items) ? (args.items as Args[]) : [];
-      if (!pedidos.length) return { contenido: { error: "El pedido necesita al menos un ítem" } };
-      const ids = pedidos.map((i) => str(i.producto_id));
-      const { data: prods } = await db.from("productos").select("id, codigo, nombre, precio_base").in("id", ids);
-      const items = [];
-      for (const it of pedidos) {
-        const p = prods?.find((x) => x.id === str(it.producto_id));
-        if (!p) return { contenido: { error: `producto_id inválido (${str(it.producto_id)}): buscá el producto primero` } };
-        const cantidad = num(it.cantidad);
-        if (!(cantidad > 0)) return { contenido: { error: `Cantidad inválida para ${p.nombre}` } };
-        const precio = it.precio_unitario !== undefined && it.precio_unitario !== null ? num(it.precio_unitario) : Number(p.precio_base);
-        items.push({
-          producto_id: p.id,
-          descripcion: p.codigo ? `${p.codigo} - ${p.nombre}` : p.nombre,
-          cantidad,
-          precio_unitario: precio,
-        });
+      const rc = await resolverCliente(db, str(args.cliente) || str(args.cliente_id));
+      if (!rc.cliente) return { contenido: { error: rc.error, opciones: rc.opciones } };
+      const cliente = rc.cliente;
+      const lineas = Array.isArray(args.items) ? (args.items as Args[]) : [];
+      if (!lineas.length) return { contenido: { error: "El pedido necesita al menos un ítem" } };
+
+      const { data: prodsData } = await db
+        .from("productos")
+        .select("id, codigo, nombre, precio_base, unidades_por_bulto, tipo_bulto")
+        .eq("activo", true)
+        .limit(1000);
+      const prods = (prodsData ?? []) as ProductoMin[];
+      const usarCliente = args.usar_precios_cliente !== false;
+      const hist = await preciosDelCliente(db, cliente.id);
+
+      const items: { producto_id: string; descripcion: string; cantidad: number; precio_unitario: number }[] = [];
+      const detalle: string[] = [];
+      const errores: string[] = [];
+      for (const it of lineas) {
+        const ref = str(it.producto_id) || str(it.codigo);
+        let p: ProductoMin | undefined;
+        if (ES_UUID.test(ref)) p = prods.find((x) => x.id === ref);
+        else {
+          const n = normal(ref);
+          p =
+            prods.find((x) => x.codigo && normal(x.codigo) === n) ??
+            (() => {
+              const c = prods.filter((x) => normal(x.nombre).includes(n) || (x.codigo && normal(x.codigo).includes(n)));
+              return c.length === 1 ? c[0] : undefined;
+            })();
+        }
+        if (!p) {
+          errores.push(`No encontré el producto "${ref}"`);
+          continue;
+        }
+        let cantidad: number;
+        let como = "";
+        const bultos = it.bultos !== undefined && it.bultos !== null ? num(it.bultos) : NaN;
+        if (bultos > 0) {
+          if (!p.unidades_por_bulto) {
+            errores.push(`${p.codigo ?? p.nombre} no tiene cargadas las unidades por bulto: preguntá cuántas unidades son`);
+            continue;
+          }
+          cantidad = bultos * p.unidades_por_bulto;
+          como = ` (${bultos} ${p.tipo_bulto ?? "bulto"}${bultos === 1 ? "" : "s"} × ${p.unidades_por_bulto})`;
+        } else {
+          cantidad = num(it.cantidad);
+        }
+        if (!(cantidad > 0)) {
+          errores.push(`Cantidad inválida para ${p.codigo ?? p.nombre}`);
+          continue;
+        }
+        let precio: number;
+        let origen: string;
+        if (it.precio_unitario !== undefined && it.precio_unitario !== null && it.precio_unitario !== "") {
+          precio = num(it.precio_unitario);
+          origen = "indicado";
+        } else if (usarCliente && hist.precios.has(p.id)) {
+          const h = hist.precios.get(p.id)!;
+          precio = h.precio;
+          origen = `precio del pedido #${h.pedido}`;
+        } else {
+          precio = Number(p.precio_base);
+          origen = usarCliente ? "precio de lista (el cliente nunca lo compró)" : "precio de lista";
+        }
+        const descripcion = p.codigo ? `${p.codigo} - ${p.nombre}` : p.nombre;
+        items.push({ producto_id: p.id, descripcion, cantidad, precio_unitario: precio });
+        detalle.push(`• ${cantidad} × ${descripcion}${como} a ${money(precio)} (${origen})`);
       }
-      const neto = items.reduce((s, i) => s + i.cantidad * i.precio_unitario, 0);
+      if (errores.length) return { contenido: { error: errores.join(". "), items_ok: detalle } };
+
+      const descuento =
+        args.descuento_porcentaje !== undefined && args.descuento_porcentaje !== null
+          ? num(args.descuento_porcentaje) || 0
+          : usarCliente
+            ? hist.descuento
+            : 0;
+      const estado = (["cotizado", "confirmado", "facturado"] as EstadoPedido[]).includes(args.estado as EstadoPedido)
+        ? (args.estado as EstadoPedido)
+        : "cotizado";
+      const bruto = items.reduce((s, i) => s + i.cantidad * i.precio_unitario, 0);
+      const neto = bruto * (1 - descuento / 100);
       const resumen =
-        `Nuevo pedido (cotizado) para ${cliente.razon_social}:\n` +
-        items.map((i) => `• ${i.cantidad} × ${i.descripcion} a ${money(i.precio_unitario)}`).join("\n") +
-        `\nNeto ${money(neto)} + IVA 21% ≈ ${money(neto * 1.21)}`;
+        `Nuevo pedido para ${cliente.razon_social} (queda ${ESTADOS_PEDIDO[estado].label.toLowerCase()}):\n` +
+        detalle.join("\n") +
+        (descuento ? `\nDescuento ${descuento}%` : "") +
+        `\nNeto ${money(neto)} + IVA 21% = ${money(neto * 1.21)}`;
       const accion: AccionPendiente = {
         tipo: "crear_pedido",
         resumen,
@@ -480,6 +658,8 @@ export async function ejecutarTool(nombre: string, args: Args): Promise<ToolResu
           cliente_id: cliente.id,
           notas: str(args.notas),
           fecha_estimada_entrega: str(args.fecha_estimada_entrega),
+          descuento_porcentaje: descuento,
+          estado_final: estado,
           items,
         },
       };
@@ -487,9 +667,9 @@ export async function ejecutarTool(nombre: string, args: Args): Promise<ToolResu
     }
 
     case "preparar_pago": {
-      const clienteId = str(args.cliente_id);
-      const { data: cliente } = await db.from("clientes").select("id, razon_social").eq("id", clienteId).maybeSingle();
-      if (!cliente) return { contenido: { error: "cliente_id inválido: buscá el cliente primero" } };
+      const rc = await resolverCliente(db, str(args.cliente_id));
+      if (!rc.cliente) return { contenido: { error: rc.error, opciones: rc.opciones } };
+      const cliente = rc.cliente;
       const monto = num(args.monto);
       if (!(monto > 0)) return { contenido: { error: "Monto inválido" } };
       const medio = args.medio_pago as MedioPago;
